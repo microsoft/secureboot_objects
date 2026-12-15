@@ -1,0 +1,37 @@
+# @file
+# Lab-only Microsoft 2023 TBSCertificate SHA-256 payloads, V1 encoding.
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[PK]
+help = "LAB ONLY: standard shared Microsoft platform certificate, not the target's original PK."
+
+[[PK.files]]
+path = "PreSignedObjects/PK/Certificate/WindowsOEMDevicesPK.der"
+signature_owner = "77fa9abd-0359-4d32-bd60-28f4e78f784b"
+
+[db]
+help = "LAB ONLY: Windows UEFI CA 2023 TBS SHA-256, with no full-certificate fallback."
+
+[[db.files]]
+path = "PreSignedObjects/DB/Certificates/windows uefi ca 2023.der"
+signature_owner = "6d6c6473-6100-4000-8000-000000000001"
+tbs_hash = "sha256"
+certificate_format = "tbs-v1"
+
+[dbx]
+help = "LAB ONLY: standard architecture-specific Microsoft revocations from this checkout."
+
+[[dbx.files]]
+path = "PreSignedObjects/DBX/dbx_info_msft_latest.json"
+signature_owner = "77fa9abd-0359-4d32-bd60-28f4e78f784b"
+
+[KEK]
+help = "LAB ONLY: Microsoft KEK CA 2023 TBS SHA-256; enrollment does not prove update authorization."
+
+[[KEK.files]]
+path = "PreSignedObjects/KEK/Certificates/microsoft corporation kek 2k ca 2023.der"
+signature_owner = "6d6c6473-6100-4000-8000-000000000001"
+tbs_hash = "sha256"
+certificate_format = "tbs-v1"

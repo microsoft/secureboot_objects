@@ -32,6 +32,11 @@ from secure_boot_default_keys import (
     create_x509_tbs_hash_signature_list,
 )
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 EXPECTED_HASH_V2_GUIDS = {
     "sha256": uuid.UUID("65325437-ca92-441e-943d-4e003faeda97"),
     "sha384": uuid.UUID("45db3553-f9a6-4026-8e48-eb1e4b07185c"),
@@ -304,6 +309,142 @@ class TestV2SignatureList(unittest.TestCase):
             for hash_algorithm, digest in hashes.items()
         )
         self.assertEqual(default_keys["x64", "DefaultDbx"], expected)
+
+
+class TestCertificateFormat(unittest.TestCase):
+    """Test explicit certificate format selection in TOML templates."""
+
+    def test_formats_and_legacy_default(self) -> None:
+        """Check exact certificate and TBS layouts through parsed TOML."""
+        certificate = _test_certificate()
+        certificate_der = certificate.public_bytes(Encoding.DER)
+        owner = uuid.UUID("6d6c6473-6100-4000-8000-000000000001")
+        for extension in (".crt", ".der"):
+            for certificate_format, options, signature_type, payload in (
+                (None, "", "a5c059a1-94e4-4aa7-87b5-ab155c2bf072", owner.bytes_le + certificate_der),
+                ("x509", "", "a5c059a1-94e4-4aa7-87b5-ab155c2bf072", owner.bytes_le + certificate_der),
+                ("x509", "signature_list_version = 2", "79518039-4715-4393-bdf8-d8e3c67fbac7", certificate_der),
+                (
+                    "tbs-v1",
+                    "",
+                    "3bd2a492-96c0-4079-b420-fcf98ef103ed",
+                    owner.bytes_le + hashlib.sha256(certificate.tbs_certificate_bytes).digest() + bytes(16),
+                ),
+                (
+                    "tbs-v2",
+                    "",
+                    "af4d21cd-7627-4b81-9e96-d4f3bbc3fae9",
+                    hashlib.sha256(certificate.tbs_certificate_bytes).digest(),
+                ),
+                (
+                    "tbs-v2",
+                    'tbs_hash = "sha384"\nsignature_list_version = 2',
+                    "78860e15-f2eb-4d16-8156-231518fb7688",
+                    hashlib.sha384(certificate.tbs_certificate_bytes).digest(),
+                ),
+            ):
+                with self.subTest(extension=extension, certificate_format=certificate_format, options=options):
+                    with tempfile.TemporaryDirectory() as temp_dir:
+                        path = Path(temp_dir) / f"test{extension}"
+                        path.write_bytes(certificate_der)
+                        config = f'[[db.files]]\npath = "{path.as_posix()}"\n{options}\n'
+                        if certificate_format is not None:
+                            config += f'certificate_format = "{certificate_format}"\n'
+                        if certificate_format != "tbs-v2":
+                            config += f'signature_owner = "{owner}"\n'
+                        keystore = tomllib.loads(config)
+                        result = build_default_keys(keystore)
+                    expected = (
+                        uuid.UUID(signature_type).bytes_le
+                        + struct.pack("<III", 28 + len(payload), 0, len(payload))
+                        + payload
+                    )
+                    for arch in ARCH_MAP.values():
+                        self.assertEqual(result[arch, "db"], expected)
+
+    def test_invalid_or_conflicting_options(self) -> None:
+        """Reject invalid selections rather than silently choosing another format."""
+        for options, message in (
+            ({"certificate_format": "unknown"}, "Unsupported certificate_format"),
+            ({"certificate_format": "x509", "tbs_hash": "sha256"}, "cannot be combined"),
+            ({"certificate_format": "tbs-v1", "signature_list_version": 2}, "conflicts"),
+            ({"certificate_format": "tbs-v2", "signature_list_version": 1}, "conflicts"),
+            ({"certificate_format": "tbs-v2", "signature_list_version": 3}, "conflicts"),
+            ({"certificate_format": "tbs-v1", "tbs_hash": "sha1"}, "Unsupported X.509 TBS hash"),
+        ):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "test.der"
+                path.write_bytes(_test_certificate().public_bytes(Encoding.DER))
+                keystore = {"db": {"files": [{"path": str(path), **options}]}}
+                with self.assertRaisesRegex(ValueError, message):
+                    build_default_keys(keystore)
+
+        with self.assertRaisesRegex(ValueError, "requires a certificate file"):
+            build_default_keys({"dbx": {"files": [{"path": "hashes.json", "certificate_format": "tbs-v2"}]}})
+
+
+class TestMicrosoft2023TbsTemplates(unittest.TestCase):
+    """Verify the lab templates against the real Microsoft certificates."""
+
+    def test_hash_only_db_and_kek_profiles(self) -> None:
+        """Check exact V1/V2 bytes without a certificate or image-hash fallback."""
+        root = Path(__file__).resolve().parent.parent
+        with (root / "Templates" / "MicrosoftAndThirdParty.toml").open("rb") as stream:
+            baseline_template = tomllib.load(stream)
+        baseline = {"PK": baseline_template["PK"], "dbx": baseline_template["DBX"]}
+        for config in baseline.values():
+            for entry in config["files"]:
+                entry["path"] = str(root / entry["path"])
+        baseline_payloads = build_default_keys(baseline)
+        certificates = {
+            "db": (
+                "PreSignedObjects/DB/Certificates/windows uefi ca 2023.der",
+                "45a0fa32604773c82433c3b7d59e7466b3ac0c67",
+            ),
+            "KEK": (
+                "PreSignedObjects/KEK/Certificates/microsoft corporation kek 2k ca 2023.der",
+                "459ab6fb5e284d272d5e3e6abc8ed663829d632b",
+            ),
+        }
+        for version in (1, 2):
+            with self.subTest(version=version):
+                template = root / "Templates" / "Tests" / f"Microsoft2023TbsSha256V{version}.toml"
+                with template.open("rb") as stream:
+                    keystore = tomllib.load(stream)
+                self.assertEqual(set(keystore), {"PK", "db", "KEK", "dbx"})
+                for variable in ("PK", "dbx"):
+                    for entry in keystore[variable]["files"]:
+                        entry["path"] = str(root / entry["path"])
+                expected_payloads = {}
+                for variable, (relative_path, thumbprint) in certificates.items():
+                    self.assertEqual(len(keystore[variable]["files"]), 1)
+                    entry = keystore[variable]["files"][0]
+                    self.assertEqual(entry["path"], relative_path)
+                    entry["path"] = str(root / relative_path)
+                    cert = x509.load_der_x509_certificate(Path(entry["path"]).read_bytes())
+                    self.assertEqual(cert.fingerprint(hashes.SHA1()).hex(), thumbprint)
+                    digest = hashlib.sha256(cert.tbs_certificate_bytes).digest()
+                    if version == 1:
+                        signature_type = uuid.UUID("3bd2a492-96c0-4079-b420-fcf98ef103ed")
+                        signature_data = uuid.UUID(entry["signature_owner"]).bytes_le + digest + bytes(16)
+                    else:
+                        signature_type = uuid.UUID("af4d21cd-7627-4b81-9e96-d4f3bbc3fae9")
+                        signature_data = digest
+                    expected_payloads[variable] = (
+                        signature_type.bytes_le
+                        + struct.pack("<III", 28 + len(signature_data), 0, len(signature_data))
+                        + signature_data
+                    )
+
+                payloads = build_default_keys(keystore)
+                self.assertEqual(set(payloads), {(arch, name) for arch in ARCH_MAP.values() for name in keystore})
+                for arch in ARCH_MAP.values():
+                    for variable in certificates:
+                        with self.subTest(arch=arch, variable=variable):
+                            self.assertEqual(payloads[arch, variable], expected_payloads[variable])
+                    for variable in ("PK", "dbx"):
+                        with self.subTest(arch=arch, variable=variable):
+                            self.assertEqual(payloads[arch, variable], baseline_payloads[arch, variable])
 
 
 if __name__ == "__main__":

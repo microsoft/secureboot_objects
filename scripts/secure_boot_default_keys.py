@@ -287,6 +287,9 @@ def create_x509_tbs_hash_signature_list(
         signature_list_version: 1 for EFI_SIGNATURE_DATA or 2 for
             EFI_SIGNATURE_V2_DATA.
 
+    V1 TimeOfRevocation is zero: unused in db, or revocation at all times in dbx.
+    V2 entries omit this field.
+
     Returns:
         The encoded EFI_SIGNATURE_LIST.
 
@@ -548,7 +551,26 @@ def build_default_keys(keystore: dict) -> dict:
                 file_ext = file_path.suffix.lower()
 
                 signature_owner = file_dict.get("signature_owner", None)
+                tbs_hash = file_dict.get("tbs_hash")
                 signature_list_version = file_dict.get("signature_list_version", 1)
+                certificate_format = file_dict.get("certificate_format")
+                if certificate_format is not None:
+                    if file_ext not in (".crt", ".der"):
+                        raise ValueError(f"certificate_format requires a certificate file: {file_path}")
+                    if certificate_format == "x509":
+                        if tbs_hash is not None:
+                            raise ValueError("certificate_format = x509 cannot be combined with tbs_hash")
+                    elif certificate_format in ("tbs-v1", "tbs-v2"):
+                        version = 1 if certificate_format == "tbs-v1" else 2
+                        if "signature_list_version" in file_dict and signature_list_version != version:
+                            raise ValueError(
+                                f"certificate_format = {certificate_format} conflicts with signature_list_version"
+                            )
+                        signature_list_version = version
+                        tbs_hash = file_dict.get("tbs_hash", "sha256")
+                    else:
+                        raise ValueError(f"Unsupported certificate_format: {certificate_format}")
+
                 if signature_owner is None and signature_list_version != 2:
                     signature_owner = INSTANCE_SIGNATURE_OWNER
                     logging.warning(
@@ -569,7 +591,7 @@ def build_default_keys(keystore: dict) -> dict:
                     file=file_path,
                     signature_owner=signature_owner,
                     target_arch=arch,
-                    tbs_hash=file_dict.get("tbs_hash"),
+                    tbs_hash=tbs_hash,
                     signature_list_version=signature_list_version,
                 )
 
